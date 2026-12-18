@@ -1,0 +1,54 @@
+plugins {
+    id 'com.android.library'
+    id 'maven-publish'
+
+}
+
+android {
+    namespace = 'com.rona.engine.mlkitgenai'
+    compileSdk = 37
+    defaultConfig {
+        minSdk = 31
+        consumerProguardFiles 'consumer-rules.pro'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+    publishing {
+        singleVariant('release') {}
+    }
+}
+
+dependencies {
+
+    implementation 'com.google.mlkit:genai-prompt:1.0.0'
+    implementation 'com.google.mlkit:genai-agent:1.0.0-alpha2'
+    implementation 'com.google.mlkit:genai-speech-recognition:1.0.0-beta1'
+    implementation 'com.google.mlkit:genai-speech-translation:1.0.0-alpha1'
+    implementation 'com.google.mlkit:genai-text-to-speech:1.0.0-alpha2'
+    implementation 'com.google.mlkit:genai-image-description:1.0.0-beta2'
+    implementation 'com.google.mlkit:genai-summarization:1.0.0-beta1'
+    implementation 'com.google.mlkit:genai-proofreading:1.0.0-beta1'
+    implementation 'com.google.mlkit:genai-rewriting:1.0.0-beta1'
+    implementation 'com.google.mlkit:genai-embedding:1.0.0-alpha2'
+}
+
+afterEvaluate {
+    publishing {
+        publications {
+            release(MavenPublication) {
+                from components.release
+                groupId = 'com.rona'
+                artifactId = 'rona-engine-mlkit-genai'
+                version = project.findProperty('releaseVersion') ?: '1.0.0'
+            }
+        }
+        repositories {
+            maven {
+                name = 'localRepo'
+                url = uri("${buildDir}/m2")
+            }
+        }
+    }
+}
