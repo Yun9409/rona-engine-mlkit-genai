@@ -41,7 +41,7 @@ afterEvaluate {
                 from components.release
                 groupId = 'com.rona'
                 artifactId = 'rona-engine-mlkit-genai'
-                version = project.findProperty('releaseVersion') ?: '1.0.0'
+                version = project.findProperty('releaseVersion') ?: '1.0.1'
             }
         }
         repositories {

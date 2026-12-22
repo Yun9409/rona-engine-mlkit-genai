@@ -460,6 +460,120 @@ class KoraMlKitGenAiBridge(
         }
     }
 
+    private fun ensureAndroidTtsEngine(): TextToSpeech? {
+        synchronized(lock) {
+            val existing = androidTts
+            if (existing != null) return existing
+        }
+        val candidates = listOf("com.google.android.tts", null)
+        for (pkg in candidates) {
+            val initLatch = CountDownLatch(1)
+            var initStatus = TextToSpeech.ERROR
+            var created: TextToSpeech? = null
+            try {
+                created = if (pkg != null) {
+                    TextToSpeech(context, { st ->
+                        initStatus = st
+                        initLatch.countDown()
+                    }, pkg)
+                } else {
+                    TextToSpeech(context) { st ->
+                        initStatus = st
+                        initLatch.countDown()
+                    }
+                }
+                val awaited = initLatch.await(5L, TimeUnit.SECONDS)
+                if (awaited && initStatus == TextToSpeech.SUCCESS) {
+                    runCatching {
+                        created.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                    }
+                    synchronized(lock) {
+                        val prev = androidTts
+                        if (prev != null && prev !== created) {
+                            runCatching { created.shutdown() }
+                            return prev
+                        }
+                        androidTts = created
+                    }
+                    return created
+                }
+            } catch (_: Throwable) {
+                // Try next TTS engine candidate
+            }
+            runCatching { created?.shutdown() }
+        }
+        return null
+    }
+
+    private fun listAndroidTtsVoices(locale: Locale): List<TtsVoiceDescriptor> {
+        val engine = ensureAndroidTtsEngine() ?: return emptyList()
+        val allVoices = runCatching { engine.voices?.toList().orEmpty() }.getOrDefault(emptyList())
+        val matched = allVoices.filter { v ->
+            v.locale?.language.equals(locale.language, ignoreCase = true)
+        }.ifEmpty {
+            allVoices.filter { v -> v.locale?.language.equals("en", ignoreCase = true) }
+        }.ifEmpty {
+            allVoices
+        }
+        if (matched.isEmpty()) {
+            val langAvail = runCatching { engine.isLanguageAvailable(locale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            if (langAvail >= TextToSpeech.LANG_AVAILABLE) {
+                val locLabel = locale.getDisplayLanguage(Locale.KOREAN).ifBlank { locale.toLanguageTag() }
+                return listOf(
+                    TtsVoiceDescriptor(
+                        voiceId = "android-default-${locale.toLanguageTag()}",
+                        displayName = "$locLabel 기기 기본 음성",
+                        locale = locale.toLanguageTag(),
+                        gender = "unknown",
+                        quality = "오프라인 기본",
+                        status = "available"
+                    )
+                )
+            }
+            return emptyList()
+        }
+        return matched
+            .sortedWith(compareBy<android.speech.tts.Voice>({ it.isNetworkConnectionRequired }, { -it.quality }, { it.name }))
+            .take(16)
+            .mapIndexed { idx, v ->
+                val vLoc = v.locale ?: locale
+                val locLabel = vLoc.getDisplayLanguage(Locale.KOREAN).ifBlank { vLoc.toLanguageTag() }
+                val shortCode = v.name
+                    .substringAfter("-x-", "")
+                    .substringBefore("-")
+                    .ifBlank { "#${idx + 1}" }
+                    .uppercase(Locale.ROOT)
+                TtsVoiceDescriptor(
+                    voiceId = v.name,
+                    displayName = "$locLabel 음성 ${idx + 1} $shortCode",
+                    locale = vLoc.toLanguageTag(),
+                    gender = "unknown",
+                    quality = if (v.isNetworkConnectionRequired) "네트워크" else "오프라인 로컬",
+                    status = "available"
+                )
+            }
+    }
+
+    private fun buildAndroidTtsFallbackCapability(locale: Locale): FeatureCapability? {
+        val voices = listAndroidTtsVoices(locale)
+        if (voices.isEmpty()) return null
+        return FeatureCapability(
+            id = "text_to_speech",
+            group = "audio",
+            label = "Text to Speech (음성 합성)",
+            status = "available",
+            reason = "Android 기본 온디바이스 TTS 엔진 사용 가능 (음성 ${voices.size}개 · ${locale.toLanguageTag()})",
+            errorCode = "",
+            loaded = androidTts != null || speechSynthesizer != null,
+            engineMode = "device_ondevice"
+        )
+    }
+
     private fun checkTtsCapability(locale: Locale): FeatureCapability {
         return try {
             val client = getOrCreateTtsClient(locale)
@@ -471,12 +585,13 @@ class KoraMlKitGenAiBridge(
                 }
             }
             if (voices.isEmpty()) {
+                buildAndroidTtsFallbackCapability(locale)?.let { return it }
                 return FeatureCapability(
                     id = "text_to_speech",
                     group = "audio",
                     label = "Text to Speech (음성 합성)",
                     status = "unavailable",
-                    reason = "이 기기에서 지원되는 GenAI TTS 음성 또는 Speech Services를 찾을 수 없습니다.",
+                    reason = "이 기기에서 지원되는 GenAI TTS 음성 또는 시스템 TTS 엔진을 찾을 수 없습니다.",
                     errorCode = "UNAVAILABLE",
                     loaded = speechSynthesizer != null
                 )
@@ -509,6 +624,9 @@ class KoraMlKitGenAiBridge(
             } else {
                 mapFeatureStatus(chosenResult.status)
             }
+            if (mappedStatus != "available") {
+                buildAndroidTtsFallbackCapability(locale)?.let { return it }
+            }
             val reason = when (mappedStatus) {
                 "available" -> "사용 가능한 음성 ${voices.size}개 (${chosenVoice.name})"
                 "downloadable" -> "TTS 음성(${chosenVoice.name}) 모델을 다운로드할 수 있습니다."
@@ -522,9 +640,11 @@ class KoraMlKitGenAiBridge(
                 status = mappedStatus,
                 reason = reason,
                 errorCode = if (mappedStatus == "unavailable") "UNAVAILABLE" else "",
-                loaded = speechSynthesizer != null
+                loaded = speechSynthesizer != null,
+                engineMode = if (mappedStatus == "available") "native" else ""
             )
         } catch (t: Throwable) {
+            buildAndroidTtsFallbackCapability(locale)?.let { return it }
             val mapped = mapAnyException(t, "TTS 상태 확인 실패")
             FeatureCapability(
                 id = "text_to_speech",
@@ -818,48 +938,69 @@ class KoraMlKitGenAiBridge(
 
         if (clean == "text_to_speech") {
             val loc = Locale.getDefault()
-            val client = getOrCreateTtsClient(loc)
-            val voices = runBlocking {
-                withTimeout(8_000L) {
-                    client.getSupportedVoices(loc).ifEmpty { client.getSupportedVoices(Locale.US) }
-                }
-            }
-            if (voices.isEmpty()) {
-                throw BridgeException("UNAVAILABLE", "다운로드 가능한 TTS 음성을 찾을 수 없습니다.")
-            }
-            var voice = voices.first()
-            var st = runBlocking { withTimeout(8_000L) { client.checkStatus(voice) } }
-            if (st.status != FeatureStatus.AVAILABLE && voices.size > 1) {
-                for (candidate in voices.drop(1).take(6)) {
-                    val res = runCatching {
-                        runBlocking { withTimeout(4_000L) { client.checkStatus(candidate) } }
-                    }.getOrNull() ?: continue
-                    if (ttsStatusRank(res) > ttsStatusRank(st)) {
-                        voice = candidate
-                        st = res
+            try {
+                val client = getOrCreateTtsClient(loc)
+                val voices = runBlocking {
+                    withTimeout(8_000L) {
+                        client.getSupportedVoices(loc).ifEmpty { client.getSupportedVoices(Locale.US) }
                     }
                 }
-            }
-            if (st.status == FeatureStatus.AVAILABLE &&
-                st.unavailableReason == FeatureStatusResult.UnavailableReason.NONE
-            ) {
-                listener.onCompleted()
+                if (voices.isEmpty()) {
+                    if (buildAndroidTtsFallbackCapability(loc) != null) {
+                        listener.onCompleted()
+                        return "available"
+                    }
+                    throw BridgeException("UNAVAILABLE", "다운로드 가능한 TTS 음성을 찾을 수 없습니다.")
+                }
+                var voice = voices.first()
+                var st = runBlocking { withTimeout(8_000L) { client.checkStatus(voice) } }
+                if (st.status != FeatureStatus.AVAILABLE && voices.size > 1) {
+                    for (candidate in voices.drop(1).take(6)) {
+                        val res = runCatching {
+                            runBlocking { withTimeout(4_000L) { client.checkStatus(candidate) } }
+                        }.getOrNull() ?: continue
+                        if (ttsStatusRank(res) > ttsStatusRank(st)) {
+                            voice = candidate
+                            st = res
+                        }
+                    }
+                }
+                if (st.status == FeatureStatus.AVAILABLE &&
+                    st.unavailableReason == FeatureStatusResult.UnavailableReason.NONE
+                ) {
+                    listener.onCompleted()
+                    return "available"
+                }
+                if (st.status == FeatureStatus.UNAVAILABLE ||
+                    st.unavailableReason != FeatureStatusResult.UnavailableReason.NONE
+                ) {
+                    if (buildAndroidTtsFallbackCapability(loc) != null) {
+                        listener.onCompleted()
+                        return "available"
+                    }
+                    throw BridgeException("UNAVAILABLE", ttsUnavailableReason(st))
+                }
+                collectDownloadFlow(clean, client.download(voice), listener)
+                val postSt = runBlocking { withTimeout(8_000L) { client.checkStatus(voice) } }
+                if (postSt.status != FeatureStatus.AVAILABLE ||
+                    postSt.unavailableReason != FeatureStatusResult.UnavailableReason.NONE
+                ) {
+                    resetClientOnDownloadFailure(clean)
+                    if (buildAndroidTtsFallbackCapability(loc) != null) {
+                        listener.onCompleted()
+                        return "available"
+                    }
+                    throw BridgeException("DOWNLOAD_INCOMPLETE", "TTS 음성(${voice.name}) 다운로드가 완료되지 않았습니다 (${ttsUnavailableReason(postSt)}).")
+                }
                 return "available"
+            } catch (t: Throwable) {
+                if (buildAndroidTtsFallbackCapability(loc) != null) {
+                    listener.onCompleted()
+                    return "available"
+                }
+                if (t is BridgeException) throw t
+                throw mapAnyException(t, "TTS 모델 준비 실패")
             }
-            if (st.status == FeatureStatus.UNAVAILABLE ||
-                st.unavailableReason != FeatureStatusResult.UnavailableReason.NONE
-            ) {
-                throw BridgeException("UNAVAILABLE", ttsUnavailableReason(st))
-            }
-            collectDownloadFlow(clean, client.download(voice), listener)
-            val postSt = runBlocking { withTimeout(8_000L) { client.checkStatus(voice) } }
-            if (postSt.status != FeatureStatus.AVAILABLE ||
-                postSt.unavailableReason != FeatureStatusResult.UnavailableReason.NONE
-            ) {
-                resetClientOnDownloadFailure(clean)
-                throw BridgeException("DOWNLOAD_INCOMPLETE", "TTS 음성(${voice.name}) 다운로드가 완료되지 않았습니다 (${ttsUnavailableReason(postSt)}).")
-            }
-            return "available"
         }
 
         if (clean == "embedding") {
@@ -1652,37 +1793,49 @@ class KoraMlKitGenAiBridge(
     @Throws(BridgeException::class)
     fun listTtsVoices(localeTag: String?): List<TtsVoiceDescriptor> {
         val loc = if (localeTag.isNullOrBlank()) Locale.getDefault() else parseLocale(localeTag)
-        val client = getOrCreateTtsClient(loc)
-        val voices = runBlocking {
-            withTimeout(10_000L) {
-                val primary = client.getSupportedVoices(loc)
-                if (primary.isNotEmpty()) primary else client.getSupportedVoices(Locale.US)
+        val mlKitVoices = runCatching {
+            val client = getOrCreateTtsClient(loc)
+            val voices = runBlocking {
+                withTimeout(10_000L) {
+                    val primary = client.getSupportedVoices(loc)
+                    if (primary.isNotEmpty()) primary else client.getSupportedVoices(Locale.US)
+                }
             }
+            voices.mapIndexed { idx, v ->
+                val stRes = runCatching {
+                    runBlocking { withTimeout(3_000L) { client.checkStatus(v) } }
+                }.getOrNull()
+                val statusStr = when {
+                    stRes == null -> "available"
+                    stRes.status == FeatureStatus.UNAVAILABLE ||
+                        stRes.unavailableReason != FeatureStatusResult.UnavailableReason.NONE -> "unavailable"
+                    else -> mapFeatureStatus(stRes.status)
+                }
+                val genderStr = when (v.gender) {
+                    VoiceInfo.Gender.FEMALE -> "female"
+                    VoiceInfo.Gender.MALE -> "male"
+                    else -> "unknown"
+                }
+                TtsVoiceDescriptor(
+                    voiceId = v.name,
+                    displayName = formatVoiceDisplayName(v, idx),
+                    locale = v.locale.toLanguageTag(),
+                    gender = genderStr,
+                    quality = inferVoiceQuality(v.name),
+                    status = statusStr
+                )
+            }
+        }.getOrDefault(emptyList())
+
+        val availableMlKit = mlKitVoices.filter { it.status == "available" }
+        if (availableMlKit.isNotEmpty()) {
+            return mlKitVoices
         }
-        return voices.mapIndexed { idx, v ->
-            val stRes = runCatching {
-                runBlocking { withTimeout(3_000L) { client.checkStatus(v) } }
-            }.getOrNull()
-            val statusStr = when {
-                stRes == null -> "available"
-                stRes.status == FeatureStatus.UNAVAILABLE ||
-                    stRes.unavailableReason != FeatureStatusResult.UnavailableReason.NONE -> "unavailable"
-                else -> mapFeatureStatus(stRes.status)
-            }
-            val genderStr = when (v.gender) {
-                VoiceInfo.Gender.FEMALE -> "female"
-                VoiceInfo.Gender.MALE -> "male"
-                else -> "unknown"
-            }
-            TtsVoiceDescriptor(
-                voiceId = v.name,
-                displayName = formatVoiceDisplayName(v, idx),
-                locale = v.locale.toLanguageTag(),
-                gender = genderStr,
-                quality = inferVoiceQuality(v.name),
-                status = statusStr
-            )
+        val androidVoices = listAndroidTtsVoices(loc)
+        if (androidVoices.isNotEmpty()) {
+            return androidVoices
         }
+        return mlKitVoices
     }
 
     @Throws(BridgeException::class)
@@ -1700,42 +1853,65 @@ class KoraMlKitGenAiBridge(
         }
         stopTts()
         val loc = if (localeTag.isNullOrBlank()) Locale.getDefault() else parseLocale(localeTag)
-        val client = getOrCreateTtsClient(loc)
-        val voices = runBlocking {
-            withTimeout(8_000L) {
-                client.getSupportedVoices(loc).ifEmpty { client.getSupportedVoices(Locale.US) }
-            }
-        }
-        if (voices.isEmpty()) {
-            throw BridgeException("UNAVAILABLE", "이 기기에서 지원되는 ML Kit TTS 음성을 찾을 수 없습니다.")
-        }
-        val selectedVoice = if (!voiceName.isNullOrBlank()) {
-            voices.firstOrNull { it.name.equals(voiceName.trim(), ignoreCase = true) } ?: voices.first()
-        } else {
-            voices.first()
-        }
         val clampedRate = speechRate.coerceIn(0.5f, 2.0f)
         val clampedPitch = pitch.coerceIn(0.5f, 2.0f)
+        val requestedVoice = voiceName?.trim().orEmpty()
         val needsRateOrPitch = abs(clampedRate - 1.0f) > 0.01f || abs(clampedPitch - 1.0f) > 0.01f
 
-        if (needsRateOrPitch) {
-            if (speakWithAndroidTts(cleanText, selectedVoice.locale, selectedVoice.name, clampedRate, clampedPitch, listener)) {
-                return selectedVoice.name
+        // If rate/pitch adjusted or explicit Android fallback voice requested, try Android TTS directly first
+        if (needsRateOrPitch || requestedVoice.startsWith("android-default-")) {
+            val used = speakWithAndroidTts(cleanText, loc, requestedVoice, clampedRate, clampedPitch, listener)
+            if (used != null) {
+                return used
             }
         }
 
-        val statusRes = runBlocking { withTimeout(8_000L) { client.checkStatus(selectedVoice) } }
-        if (statusRes.status != FeatureStatus.AVAILABLE) {
-            val msg = if (statusRes.status == FeatureStatus.DOWNLOADABLE) {
-                "TTS 음성(${selectedVoice.name}) 다운로드가 필요합니다."
-            } else if (statusRes.status == FeatureStatus.DOWNLOADING) {
-                "TTS 음성(${selectedVoice.name})을 다운로드하는 중입니다."
+        // Try ML Kit GenAI SpeechSynthesis when available
+        var mlKitFailureMsg: String? = null
+        val mlKitClientAndVoice: Pair<SpeechSynthesizer, VoiceInfo>? = runCatching {
+            val client = getOrCreateTtsClient(loc)
+            val voices = runBlocking {
+                withTimeout(8_000L) {
+                    client.getSupportedVoices(loc).ifEmpty { client.getSupportedVoices(Locale.US) }
+                }
+            }
+            if (voices.isEmpty()) {
+                mlKitFailureMsg = "이 기기에서 지원되는 ML Kit TTS 음성을 찾을 수 없습니다."
+                return@runCatching null
+            }
+            val selectedVoice = if (requestedVoice.isNotEmpty()) {
+                voices.firstOrNull { it.name.equals(requestedVoice, ignoreCase = true) } ?: voices.first()
             } else {
-                ttsUnavailableReason(statusRes)
+                voices.first()
             }
-            throw BridgeException("UNAVAILABLE", msg)
+            val statusRes = runBlocking { withTimeout(8_000L) { client.checkStatus(selectedVoice) } }
+            if (statusRes.status != FeatureStatus.AVAILABLE ||
+                statusRes.unavailableReason != FeatureStatusResult.UnavailableReason.NONE
+            ) {
+                mlKitFailureMsg = when (statusRes.status) {
+                    FeatureStatus.DOWNLOADABLE -> "TTS 음성(${selectedVoice.name}) 다운로드가 필요합니다."
+                    FeatureStatus.DOWNLOADING -> "TTS 음성(${selectedVoice.name})을 다운로드하는 중입니다."
+                    else -> ttsUnavailableReason(statusRes)
+                }
+                return@runCatching null
+            }
+            client to selectedVoice
+        }.onFailure { err ->
+            mlKitFailureMsg = mapAnyException(err, "ML Kit TTS 초기화 실패").message
+        }.getOrNull()
+
+        if (mlKitClientAndVoice == null) {
+            val fallbackUsed = speakWithAndroidTts(cleanText, loc, requestedVoice, clampedRate, clampedPitch, listener)
+            if (fallbackUsed != null) {
+                return fallbackUsed
+            }
+            throw BridgeException(
+                "UNAVAILABLE",
+                mlKitFailureMsg ?: "이 기기에서 사용 가능한 TTS 엔진을 찾을 수 없습니다. Android 음성 출력 설정을 확인해 주세요."
+            )
         }
 
+        val (client, selectedVoice) = mlKitClientAndVoice
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -1747,26 +1923,42 @@ class KoraMlKitGenAiBridge(
         )
 
         ttsJob = scope.launch {
+            var startedSpeaking = false
             try {
                 client.synthesize(req).collect { resp ->
                     when (resp) {
                         is SpeechSynthesizerResponse.StatusUpdate -> {
-                            listener.onStatus(resp.status.name.lowercase(Locale.ROOT))
+                            val stName = resp.status.name.lowercase(Locale.ROOT)
+                            if (stName == "start" || stName == "speaking") {
+                                startedSpeaking = true
+                            }
+                            listener.onStatus(stName)
                         }
                         is SpeechSynthesizerResponse.RangeStart -> {
+                            startedSpeaking = true
                             listener.onRange(resp.start, resp.end, resp.frame)
                         }
                         is SpeechSynthesizerResponse.Error -> {
+                            if (!startedSpeaking &&
+                                speakWithAndroidTts(cleanText, selectedVoice.locale, selectedVoice.name, clampedRate, clampedPitch, listener) != null
+                            ) {
+                                return@collect
+                            }
                             listener.onError("TTS_${resp.errorCode}", "TTS 재생 오류 (코드 ${resp.errorCode})")
                         }
                         is SpeechSynthesizerResponse.AudioAvailable -> {
-                            // Audio playback is handled directly by SpeechSynthesizer when AudioAttributes is provided
+                            startedSpeaking = true
                         }
                     }
                 }
-            } catch (ce: CancellationException) {
+            } catch (_: CancellationException) {
                 listener.onStatus("stop")
             } catch (t: Throwable) {
+                if (!startedSpeaking &&
+                    speakWithAndroidTts(cleanText, selectedVoice.locale, selectedVoice.name, clampedRate, clampedPitch, listener) != null
+                ) {
+                    return@launch
+                }
                 val mapped = mapAnyException(t, "TTS 음성 합성 중 오류가 발생했습니다")
                 listener.onError(mapped.errorCode, mapped.message)
             }
@@ -1781,31 +1973,27 @@ class KoraMlKitGenAiBridge(
         speechRate: Float,
         pitch: Float,
         listener: TtsListener
-    ): Boolean {
+    ): String? {
         return try {
-            val existing = androidTts
-            val engine: TextToSpeech = if (existing != null) {
-                existing
-            } else {
-                val initLatch = CountDownLatch(1)
-                var initStatus = TextToSpeech.ERROR
-                var created: TextToSpeech? = null
-                created = TextToSpeech(context, { st ->
-                    initStatus = st
-                    initLatch.countDown()
-                }, "com.google.android.tts")
-                val awaited = initLatch.await(5L, TimeUnit.SECONDS)
-                if (!awaited || initStatus != TextToSpeech.SUCCESS) {
-                    runCatching { created.shutdown() }
-                    return false
-                }
-                androidTts = created
-                created
+            val engine = ensureAndroidTtsEngine() ?: return null
+            val langRes = engine.setLanguage(locale)
+            if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.setLanguage(Locale.getDefault())
             }
-            engine.language = locale
-            val matched = engine.voices?.firstOrNull { it.name.equals(voiceId, ignoreCase = true) }
+            var appliedVoiceName = "android-default-${locale.toLanguageTag()}"
+            val voices = runCatching { engine.voices }.getOrNull()
+            val matched = if (voiceId.isNotBlank() && !voiceId.startsWith("android-default-")) {
+                voices?.firstOrNull { it.name.equals(voiceId, ignoreCase = true) }
+            } else {
+                null
+            } ?: voices?.firstOrNull {
+                it.locale?.language.equals(locale.language, ignoreCase = true) && !it.isNetworkConnectionRequired
+            } ?: voices?.firstOrNull {
+                it.locale?.language.equals(locale.language, ignoreCase = true)
+            }
             if (matched != null) {
                 engine.voice = matched
+                appliedVoiceName = matched.name
             }
             engine.setSpeechRate(speechRate)
             engine.setPitch(pitch)
@@ -1830,9 +2018,9 @@ class KoraMlKitGenAiBridge(
             })
             val params = Bundle()
             val queued = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-            queued == TextToSpeech.SUCCESS
+            if (queued == TextToSpeech.SUCCESS) appliedVoiceName else null
         } catch (_: Throwable) {
-            false
+            null
         }
     }
 
